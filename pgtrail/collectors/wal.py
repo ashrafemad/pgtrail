@@ -20,6 +20,21 @@ def wait_flushed(obs, timeout=2.0):
         time.sleep(0.02)
 
 
+def new_pages(records):
+    """Buffer keys of pages this statement created: a heap page started by an
+    INSERT (+INIT), the new right half of a B-tree split, a new B-tree root."""
+    keys = []
+    for r in records:
+        blocks, kind = r["blocks"], r["record_type"]
+        if "+INIT" in kind and blocks:
+            keys.append(blocks[0]["key"])
+        elif r["resource_manager"] == "Btree" and kind in ("SPLIT_L", "SPLIT_R") and len(blocks) > 1:
+            keys.append(blocks[1]["key"])
+        elif r["resource_manager"] == "Btree" and kind == "NEWROOT" and blocks:
+            keys.append(blocks[0]["key"])
+    return keys
+
+
 def collect(obs, rels, start_lsn, end_lsn, xid):
     if obs.execute("select %s::pg_lsn >= %s::pg_lsn", (start_lsn, end_lsn)).fetchone()[0]:
         rows = []

@@ -51,4 +51,15 @@ def parse_notices(notices):
                 plan = json.loads(primary.split("plan:", 1)[1])
             except ValueError:
                 plan = None
+    if plan:
+        _whole_rows(plan.get("Plan") or {})
     return stages, plan
+
+
+def _whole_rows(node):
+    """PostgreSQL 18 reports rows per loop with decimals (5.00); keep whole numbers whole."""
+    for key in ("Actual Rows", "Plan Rows"):
+        if isinstance(node.get(key), float) and node[key].is_integer():
+            node[key] = int(node[key])
+    for child in node.get("Plans", []):
+        _whole_rows(child)

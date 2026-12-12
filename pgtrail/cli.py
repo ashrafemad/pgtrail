@@ -9,17 +9,61 @@ from . import __version__
 from .actual import render_actual
 from .arcade import PACES, Arcade, ArcadeUnavailable, play
 from .catch import CatchGame
+from .family import FamilyGame
 from .maze import MazeGame
 from .render import render
 from .tracer import TraceError, run_trace
 
-THEMES = {"classic": Arcade, "catch": CatchGame, "maze": MazeGame}
+THEMES = {"classic": Arcade, "catch": CatchGame, "maze": MazeGame, "family": FamilyGame}
+
+
+def lab_main(argv):
+    from .lab import LABS, LabError, render_lab, run_lab
+    from .labview import LabGame
+    ap = argparse.ArgumentParser(
+        prog="pgtrail lab",
+        description="Break PostgreSQL on purpose in a scratch schema (pgtrail_lab), watch what goes "
+                    "wrong, then fix it. Your own tables are never touched.",
+    )
+    ap.add_argument("name", choices=sorted(LABS), help="which experiment: "
+                    + "; ".join(f"{n}: {lab.summary}" for n, lab in sorted(LABS.items())))
+    ap.add_argument("-d", "--dsn", default=os.environ.get("PGTRAIL_DSN", ""),
+                    help="libpq connection string; default: $PGTRAIL_DSN, then the usual PG* variables")
+    ap.add_argument("--pace", choices=list(PACES),
+                    help="play the experiment as an animation in the lab: normal, slow or slower")
+    ap.add_argument("--keep", action="store_true",
+                    help="keep the pgtrail_lab schema afterwards, to look around in it yourself")
+    ap.add_argument("--json", action="store_true", help="print the result, with every trace, as JSON")
+    ap.add_argument("--no-color", action="store_true", help="plain text without colours")
+    args = ap.parse_args(argv)
+    if args.pace and not args.json and not sys.stdout.isatty():
+        sys.exit("pgtrail lab: the animation needs an interactive terminal")
+    try:
+        result = run_lab(args.name, args.dsn, keep=args.keep)
+    except LabError as e:
+        sys.exit(f"pgtrail lab: {e}")
+    except psycopg.OperationalError as e:
+        sys.exit(f"pgtrail lab: cannot connect: {str(e).strip()}")
+    if args.json:
+        _print(json.dumps(result, indent=2, default=str))
+    elif args.pace:
+        try:
+            play(result, story=LabGame, pace=args.pace)
+        except ArcadeUnavailable as e:
+            sys.exit(f"pgtrail lab: {e}")
+    else:
+        _print(render_lab(result, color=False if args.no_color else None))
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["lab"]:
+        return lab_main(argv[1:])
     ap = argparse.ArgumentParser(
         prog="pgtrail",
         description="Follow one SQL statement through PostgreSQL, layer by layer.",
+        epilog="pgtrail lab NAME: break PostgreSQL on purpose in a scratch schema and watch what "
+               "goes wrong (pgtrail lab --help)",
     )
     ap.add_argument("sql", help="the statement to run (it really runs; see --rollback)")
     ap.add_argument("-d", "--dsn", default=os.environ.get("PGTRAIL_DSN", ""),
@@ -51,8 +95,8 @@ def main(argv=None):
                     help="how many changed pages the PAGES section reads back (default 8)")
     ap.add_argument("--theme", choices=sorted(THEMES),
                     help="replay the trace as an animation with this look: classic (80x24), "
-                         "catch (a monster-catching adventure, 100x30) or maze (a maze chase, "
-                         "100x30)")
+                         "catch (a monster-catching adventure, 100x30), maze (a maze chase, "
+                         "100x30) or family (an animated family sitcom, 100x30)")
     ap.add_argument("--pace", choices=[*PACES, "actual"],
                     help="how long each step of the animation stays on screen to be read: "
                          "normal, slow or slower (default normal). While it plays: space next "

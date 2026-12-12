@@ -17,7 +17,7 @@ def snapshot(obs):
     return {tuple(r[:5]): (r[5], r[6]) for r in obs.execute(_SNAPSHOT)}
 
 
-def diff(rels, before, after, modified_keys=()):
+def diff(rels, before, after, modified_keys=(), new_keys=()):
     """Group changed buffers by relation and fork.
 
     modified_keys are the blocks named in the statement's WAL records. They are
@@ -25,16 +25,18 @@ def diff(rels, before, after, modified_keys=()):
     that was already dirty before the statement touched it.
     """
     modified_keys = {tuple(k) for k in modified_keys}
+    new_keys = {tuple(k) for k in new_keys}
     groups, cleaned = {}, 0
     for key, (dirty, usage) in after.items():
         prev = before.get(key)
-        loaded = prev is None
-        dirtied = dirty and (loaded or not prev[0])
-        touched = (not loaded) and usage > prev[1]
+        new = prev is None and key in new_keys      # added to the file, not read from it
+        loaded = prev is None and not new
+        dirtied = dirty and (prev is None or not prev[0])
+        touched = prev is not None and usage > prev[1]
         if prev and prev[0] and not dirty:
             cleaned += 1
         modified = key in modified_keys
-        if not (loaded or dirtied or touched or modified):
+        if not (loaded or new or dirtied or touched or modified):
             continue
         db, ts, node, fork, block = key
         gkey = (db, ts, node, fork)
@@ -49,9 +51,10 @@ def diff(rels, before, after, modified_keys=()):
             {
                 "block": block,
                 "loaded": loaded,
+                "new": new,
                 "dirtied": dirtied,
                 "modified": modified,
-                "usage_before": None if loaded else prev[1],
+                "usage_before": None if prev is None else prev[1],
                 "usage_after": usage,
                 "key": list(key),
                 # only past the first 1 GB segment does a block live in another file
@@ -67,6 +70,7 @@ def diff(rels, before, after, modified_keys=()):
         "summary": {
             "touched": len(pages),
             "loaded": sum(p["loaded"] for p in pages),
+            "new": sum(p["new"] for p in pages),
             "modified": sum(p["modified"] for p in pages),
             "dirtied_without_wal": sum(p["dirtied"] and not p["modified"] for p in pages),
             "evicted": sum(1 for k in before if k not in after),

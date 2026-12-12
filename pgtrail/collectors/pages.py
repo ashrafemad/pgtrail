@@ -11,12 +11,15 @@ _BT_TYPES = {"l": "leaf", "i": "internal", "r": "root", "d": "deleted", "e": "ig
 
 
 def _header(obs, rel, block):
-    lsn, lower, upper, special, size = obs.execute(
-        "select lsn::text, lower, upper, special, pagesize "
-        "from page_header(get_raw_page(%s, 'main', %s))",
-        (rel, block),
+    # the checksum field in memory is stale: the real one is computed as the page
+    # is written out, so compute what it will be
+    lsn, lower, upper, special, size, checksum = obs.execute(
+        "select h.lsn::text, h.lower, h.upper, h.special, h.pagesize, page_checksum(p, %s) "
+        "from get_raw_page(%s, 'main', %s) p, page_header(p) h",
+        (block, rel, block),
     ).fetchone()
     return {
+        "checksum": checksum & 0xFFFF,
         "lsn": lsn,
         "lower": lower,
         "upper": upper,
@@ -27,7 +30,7 @@ def _header(obs, rel, block):
     }
 
 
-def _heap(obs, rel, block, xid, committed):
+def _heap(obs, rel, block, xid, committed, toast=False):
     items = obs.execute(
         "select lp, lp_flags, lp_off, lp_len, t_xmin::text, t_xmax::text, t_ctid::text, "
         "t_infomask, t_infomask2 from heap_page_items(get_raw_page(%s, 'main', %s))",
@@ -43,7 +46,7 @@ def _heap(obs, rel, block, xid, committed):
         base = {"lp": lp, "offset": off, "length": length, "xmin": xmin, "xmax": xmax}
         if xmin == str(xid):
             row = None
-            if committed and xmax != str(xid):
+            if committed and xmax != str(xid) and not toast:     # TOAST tables have no row type
                 got = obs.execute(
                     sql.SQL("select t::text from {} t where ctid = %s::tid").format(sql.SQL(rel)),
                     (tid,),
@@ -107,8 +110,11 @@ def collect(obs, wal, xid, committed, max_pages=8):
                 index_blocks.append(b)
     out, new_tids = [], []
     total = len(heap_blocks) + len(index_blocks)
+    # the statement's own tables first; TOAST chunks only fill what room is left
+    heap_blocks.sort(key=lambda b: b["kind"] == "toast")
+    index_blocks.sort(key=lambda b: b["relation"].startswith("pg_toast."))
     for b in heap_blocks[:max_pages]:
-        body, tids = _heap(obs, b["relation"], b["block"], xid, committed)
+        body, tids = _heap(obs, b["relation"], b["block"], xid, committed, b["kind"] == "toast")
         new_tids += tids
         out.append(dict(relation=b["relation"], block=b["block"], type="heap",
                         header=_header(obs, b["relation"], b["block"]), **body))

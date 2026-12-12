@@ -14,8 +14,9 @@ import textwrap
 import tty
 
 
-from .render import (TREE_TITLES, TREE_WORDS, considered, lock_wait, plan_name, plan_table,
-                     request, stage_cost, tree_pages, tree_rows, why_chosen, no_index_words, btree_pages, wait_view)
+from .render import (TREE_TITLES, TREE_WORDS, book_events, considered, layout_view, lock_wait, page_layout,
+                     page_layout_words, plan_name, plan_table, request, stage_cost, tree_pages, tree_rows,
+                     why_chosen, no_index_words, btree_pages, wait_view)
 
 W, H = 80, 24
 FPS = 30
@@ -139,6 +140,15 @@ def name_lines(name, width, clock=0):
     return (pages[(clock // PAGE_FRAMES) % len(pages)] + [""])[:2]
 
 
+def layout_overlay(name, h, styles, width, title_style):
+    """A box showing one page as the book draws a slotted page, to scale."""
+    bar = [("[", styles["header"])] + [(chars, styles[part]) for chars, part in page_layout(h, width)] + [("]", styles["header"])]
+    words = textwrap.wrap(page_layout_words(h), width)
+    rows = [("INSIDE A PAGE", title_style), (f"{name} · {h['page_size']:,} bytes", styles["header"]), ("", ""), (bar, "")]
+    rows += [("", "")] + [(line.ljust(width + 2), styles["words"]) for line in words]
+    return rows
+
+
 def relative(path, trace):
     """A data file path relative to the data directory, which is long and the same for all."""
     root = trace["meta"].get("data_directory")
@@ -212,7 +222,7 @@ class Arcade:
         for i, slot in enumerate(self.slots[:CLASSIC_SLOTS]):
             x = 1 + i * CLASSIC_SLOT_W
             style = {"read": YELLOW, "hit": GREEN, "dirty": RED, "soft": MAGENTA,
-                     "clean": GREEN}[slot["state"]]
+                     "clean": GREEN, "new": CYAN}[slot["state"]]
             if slot.get("flash", 0) > 0:
                 slot["flash"] -= 1
                 style = WHITE if blink else style
@@ -227,7 +237,7 @@ class Arcade:
                      else f"{slot['fork']} blk {slot['block']}")
             c.put(x + 1, 13, where[: w - 2], style)
             tag = {"read": "READ IN", "hit": "HIT", "dirty": "DIRTY", "soft": "DIRTY*",
-                   "clean": "CLEAN"}[slot["state"]]
+                   "clean": "CLEAN", "new": "NEW"}[slot["state"]]
             c.center(14, f" {tag} ", style, x, x + w)
         if len(self.slots) > CLASSIC_SLOTS:
             c.put(78, 12, f"+{len(self.slots) - CLASSIC_SLOTS}", DIM)
@@ -460,6 +470,9 @@ class Arcade:
                 self.disk_flash = 6
                 yield from self.travel(index, False, YELLOW)
                 slot["state"] = "read"
+            elif p.get("new"):
+                self.caption = f"NEW PAGE: {name} block {p['block']} added to the end of {where}, nothing to read"
+                slot["state"] = "new"
             else:
                 self.caption = f"BUFFER MANAGER · HIT: {name} block {p['block']} is already in memory"
             slot["flash"] = 8
@@ -485,6 +498,18 @@ class Arcade:
             self.caption = (f"WAL: {rec['resource_manager']}/{rec['record_type']} record, "
                             f"{rec['bytes']} bytes{fpi}, still in memory")
             yield from self.hold(12)
+        for kind, title, words in book_events(t):
+            self.caption = f"{title}: {words}"
+            yield from self.hold(max(30, len(words.split()) * 5))
+        view = layout_view(t) if self.detail == "full" else None
+        if view:
+            styles = {"header": DIM, "pointers": YELLOW, "free": DIM, "tuples": GREEN, "special": DIM,
+                      "words": WHITE}
+            self.overlay = layout_overlay(*view, styles, 56, YELLOW)
+            self.caption = ("SLOTTED PAGE: line pointers grow from the top, tuples from the bottom; "
+                            "the page is full when they meet")
+            yield from self.hold(90)
+            self.overlay = None
 
     def finish(self, end):
         t = self.t

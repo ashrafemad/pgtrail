@@ -6,11 +6,11 @@ happened. Pellet colors are the same event colors as every other theme.
 Locks are ghosts that chase the chomper while they are held; the COMMIT fsync
 is the power pellet that sends them home.
 """
-from .arcade import (_width, FULL_REPORT_HINT, KEYS_HINT, MAX_SLOTS, PAGE_FRAMES, STAGE_ORDER, sql_canvas,
-                     wrap_items)
+from .arcade import (_width, FULL_REPORT_HINT, KEYS_HINT, MAX_SLOTS, PAGE_FRAMES, STAGE_ORDER, layout_overlay,
+                     sql_canvas, wrap_items)
 from .catch import (MAX_ANIMATED_WAL, READ_FRAMES_PER_WORD, TYPE_SPEED, disk_line, wal_files,
                     draw_slots, more_pages, new_slot)
-from .render import (TREE_TITLES, TREE_WORDS, considered, lock_wait, plan_name, plan_table,
+from .render import (TREE_TITLES, TREE_WORDS, book_events, considered, layout_view, lock_wait, plan_name, plan_table,
                      request, stage_cost, tree_pages, tree_rows, why_chosen, no_index_words, btree_pages, wait_view)
 from .palette import BG, DIM, EXPLAIN, DIRTY, DISK, GOLD, HIT, QUERY, READ, TEXT, WAL, rgb
 
@@ -22,8 +22,17 @@ GHOST_COLORS = (rgb(255, 70, 70, "1;31"), rgb(255, 150, 210, "1;35"),
 LEGEND = (("•", QUERY, "message"), ("•", TEXT, "stage"), ("♦", HIT, "cache hit"),
           ("◆", READ, "disk read"), ("•", WAL, "WAL"), ("●", DISK, "to disk"),
           ("ᗣ", GHOST_COLORS[0], "lock"))
-SLOT_STYLE = {"read": READ, "hit": HIT, "dirty": DIRTY, "soft": DIRTY, "clean": DISK}
-SLOT_TAG = {"read": "READ IN", "hit": "HIT", "dirty": "DIRTY", "soft": "DIRTY*", "clean": "CLEAN"}
+SLOT_STYLE = {"read": READ, "hit": HIT, "dirty": DIRTY, "soft": DIRTY, "clean": DISK, "new": GOLD}
+SLOT_TAG = {"read": "READ IN", "hit": "HIT", "dirty": "DIRTY", "soft": "DIRTY*", "clean": "CLEAN", "new": "NEW"}
+BOOK_FUN = {
+    "split": "Wall break! A full page splits in two",
+    "newroot": "Level up! The index grew a new level on top",
+    "dedup": "Equal keys squeezed into one posting list",
+    "toast": "Bonus fruit too big for the lane: stored in the side room (TOAST)",
+    "ring": "Ring lane: the same few buffers, eaten again and again",
+    "evict": "No room in the house: buffers evicted",
+    "write": "The chomper stopped to write pages out itself",
+}
 
 # layout of the 100x30 screen
 MAZE_X0, MAZE_X1 = 1, 62               # outer walls
@@ -272,7 +281,7 @@ class MazeGame:
         pages = [(g, p) for g in groups for p in g["pages"]]
         pages.sort(key=lambda gp: (gp[0]["system"], gp[0]["kind"] != "index"))
         for g, p in pages[:MAX_SLOTS]:
-            glyph, style = ("◆", READ) if p["loaded"] else ("♦", HIT)
+            glyph, style = ("◆", READ) if p["loaded"] else ("◆", GOLD) if p.get("new") else ("♦", HIT)
             lanes[1].append((glyph, style, lambda g=g, p=p: self.e_page(g, p)))
         if len(pages) > MAX_SLOTS:
             lanes[1].append(("♦", HIT, lambda: self.e_more_pages(pages[MAX_SLOTS:])))
@@ -283,6 +292,10 @@ class MazeGame:
             lanes[1].append(("•", WAL, lambda r=rec: self.e_wal(r)))
         if len(changes) > MAX_ANIMATED_WAL:
             lanes[1].append(("•", WAL, lambda: self.e_more_wal(changes[MAX_ANIMATED_WAL:])))
+        for kind, title, words in book_events(t):
+            lanes[1].append(("✦", GOLD, lambda k=kind, ti=title, w=words: self.e_book(k, ti, w)))
+        if self.detail == "full" and layout_view(t):
+            lanes[1].append(("▤", TEXT, self.e_layout))
 
         end = t["end"]
         lanes[2].append(("•", DIRTY if t["result"]["error"] else QUERY, self.e_result))
@@ -431,7 +444,13 @@ class MazeGame:
         slot["flash"] = 8
         who = f"{slot['rel']} block {p['block']}"
         index = len(self.slots)
-        if p["loaded"]:
+        if p.get("new"):
+            slot["state"] = "new"
+            self.slots.append(slot)
+            yield from self.tell(f"Fresh page! {who} was just created",
+                                 "no room left, so a new page was added at the end of "
+                                 f"{slot['file'] or 'its file'}: nothing to read from disk", 8)
+        elif p["loaded"]:
             self.reads += 1
             self.say(f"Chewing... {who} is not in memory!",
                      "buffer manager: a miss, the backend waits while the page is read from the OS")
@@ -475,6 +494,20 @@ class MazeGame:
         self.tape.append({"text": f"{rec['record_type']} {rec['bytes']}B", "saved": False})
         self.wal_bytes += rec["bytes"]
         yield from self.hold(self.read_time(10))
+
+    def e_book(self, kind, title, words):
+        self.overlay = [(title, GOLD)]
+        yield from self.tell(BOOK_FUN[kind], words)
+        self.overlay = None
+
+    def e_layout(self):
+        name, h = layout_view(self.t)
+        styles = {"header": DIM, "pointers": GOLD, "free": DIM, "tuples": HIT, "special": DIM, "words": TEXT}
+        self.overlay = layout_overlay(name, h, styles, 70, CHOMP)
+        yield from self.tell(f"Inside {name}",
+                             "a slotted page: the line pointers grow from the top, the tuples from the bottom, "
+                             "and the page is full when they meet")
+        self.overlay = None
 
     def e_more_pages(self, pages):
         for g, p in pages:

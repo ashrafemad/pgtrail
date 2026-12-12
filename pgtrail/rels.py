@@ -56,7 +56,10 @@ class Rels:
             row = self.conn.execute(
                 """
                 select c.oid::regclass::text, c.relkind::text,
-                       coalesce(am.amname, ''), c.oid < 16384
+                       coalesce(am.amname, ''), c.oid < 16384,
+                       (select o.oid::regclass::text from pg_class o
+                        where o.reltoastrelid in (c.oid, (select i.indrelid from pg_index i
+                                                          where i.indexrelid = c.oid)))
                 from pg_class c left join pg_am am on am.oid = c.relam
                 where c.oid = pg_filenode_relation(%s, %s)
                 """,
@@ -70,5 +73,7 @@ class Rels:
                     "system": row[3],
                     "inspectable": db == self.db_oid,
                 }
+                if row[4]:                  # a TOAST table or its index: whose big values
+                    info["toast_of"] = row[4]
         self._cache[key] = info
         return info

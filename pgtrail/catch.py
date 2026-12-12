@@ -7,9 +7,9 @@ event, and every line in the text box has a plain explanation under it.
 """
 import math
 
-from .arcade import (_width, FULL_REPORT_HINT, KEYS_HINT, MAX_SLOTS, PAGE_FRAMES, STAGE_ORDER, name_lines,
-                     relative, sql_canvas, wrap_items)
-from .render import (TREE_TITLES, TREE_WORDS, considered, lock_wait, plan_name, plan_table,
+from .arcade import (_width, FULL_REPORT_HINT, KEYS_HINT, MAX_SLOTS, PAGE_FRAMES, STAGE_ORDER, layout_overlay,
+                     name_lines, relative, sql_canvas, wrap_items)
+from .render import (TREE_TITLES, TREE_WORDS, book_events, considered, layout_view, lock_wait, plan_name, plan_table,
                      request, stage_cost, tree_pages, tree_rows, why_chosen, no_index_words, btree_pages, wait_view)
 from .palette import BG, DIM, EXPLAIN, DIRTY, DISK, GOLD, HIT, QUERY, READ, TEXT, WAL, rgb
 
@@ -25,8 +25,18 @@ SPIN = "◐◓◑◒"
 GRASS_CHARS = ",;'`,;\"'"
 TYPE_SPEED = 3                          # text box characters per frame
 READ_FRAMES_PER_WORD = 6                # at 30 fps: about 5 words a second
-SLOT_STYLE = {"read": READ, "hit": HIT, "dirty": DIRTY, "soft": DIRTY, "clean": DISK}
-SLOT_TAG = {"read": "NEW", "hit": "HIT", "dirty": "DRT", "soft": "DRT*", "clean": "OK"}
+SLOT_STYLE = {"read": READ, "hit": HIT, "dirty": DIRTY, "soft": DIRTY, "clean": DISK, "new": GOLD}
+SLOT_TAG = {"read": "CAUGHT", "hit": "HIT", "dirty": "DRT", "soft": "DRT*", "clean": "OK", "new": "EGG"}
+# what the storage engine did, told the catch way (render.book_events has the plain words)
+BOOK_FUN = {
+    "split": "The page used SPLIT! It broke into two pages!",
+    "newroot": "The index is evolving! It grew a whole new level!",
+    "dedup": "Equal keys huddled together: DEDUPLICATION!",
+    "toast": "Too big to carry! The value went to the storage box (TOAST)",
+    "ring": "The trainer kept reusing the same few balls (a ring buffer)",
+    "evict": "Your party was full! Some members were sent away to make room",
+    "write": "The trainer had to stop and write pages to disk himself!",
+}
 
 # layout of the 100x30 screen
 TRACK_X0, TRACK_X1, TRACK_Y = 16, 36, 5
@@ -358,7 +368,7 @@ class CatchGame:
             (f"PAGES MODIFIED           {b.get('modified', 0):5d}", DIRTY),
             (f"SAVE FILE (WAL)       {self.wal_bytes:6d} B", WAL),
             (f"BADGES (locks)           {self.badges_earned:5d}", GOLD),
-            (f"CACHE HITS (no catch)    {b.get('touched', 0) - b.get('loaded', 0):5d}", HIT),
+            (f"CACHE HITS (no catch)    {b.get('touched', 0) - b.get('loaded', 0) - b.get('new', 0):5d}", HIT),
         ]
         yield from self.hold(75)
 
@@ -481,7 +491,14 @@ class CatchGame:
                 self.slots.append(slot)
                 continue
             via = "B-tree index" if g["kind"] == "index" else "table"
-            if p["loaded"]:
+            if p.get("new"):
+                slot.update(state="new", flash=8)
+                self.slots.append(slot)
+                yield from self.pop(index, GOLD)
+                yield from self.tell(f"An egg hatched! {who} is a brand new page!",
+                                     f"the {via} had no room left, so a new page was added at the end of "
+                                     f"{slot['file'] or 'its file'}: nothing to read from disk")
+            elif p["loaded"]:
                 self.say(f"A wild {who} appeared in the tall grass!",
                          f"buffer manager: a miss, the {via} page is not in shared buffers yet")
                 yield from self.hold(self.read_time(0))
@@ -536,6 +553,23 @@ class CatchGame:
                 self.wal_bytes += rec["bytes"]
             yield from self.tell(f"...and {len(rest)} more records went into the save log",
                                  f"{sum(r['bytes'] for r in rest)} more WAL bytes", 20)
+        yield from self.book_scene()
+
+    def book_scene(self):
+        """Splits, new levels, TOAST and ring buffers: the storage engine at work."""
+        for kind, title, words in book_events(self.t):
+            self.overlay = [(title, GOLD)]
+            yield from self.tell(BOOK_FUN[kind], words)
+        self.overlay = None
+        view = layout_view(self.t) if self.detail == "full" else None
+        if view:
+            styles = {"header": DIM, "pointers": GOLD, "free": DIM, "tuples": HIT, "special": DIM,
+                      "words": TEXT}
+            self.overlay = layout_overlay(*view, styles, 70, GOLD)
+            yield from self.tell(f"Let's look inside {view[0]}!",
+                                 "a slotted page: the line pointers grow from the top, the tuples from the "
+                                 "bottom, and the page is full when they meet")
+            self.overlay = None
 
     def _slot_of(self, rec):
         for b in rec["blocks"]:

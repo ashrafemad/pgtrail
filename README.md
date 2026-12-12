@@ -14,7 +14,9 @@ bytes on those pages, the commit's flush to disk, and the files on disk behind
 all of it. Nothing is simulated: every number is measured.
 
 It prints a full report, or replays the same trace as a terminal animation
-(three themes), or shows how fast it all really was.
+(four themes), or shows how fast it all really was. And `pgtrail lab` breaks
+PostgreSQL on purpose, in a scratch schema, so you can watch what goes wrong and
+how the fix works.
 
 - [Quick start](#quick-start)
 - [What you need](#what-you-need)
@@ -26,6 +28,7 @@ It prints a full report, or replays the same trace as a terminal animation
 - [All options](#all-options)
 - [What the report shows](#what-the-report-shows)
 - [Two sessions at once](#two-sessions-at-once)
+- [Labs: break it on purpose](#labs-break-it-on-purpose)
 - [Troubleshooting](#troubleshooting)
 - [How the code is laid out](#how-the-code-is-laid-out)
 - [What it does not cover yet](#what-it-does-not-cover-yet)
@@ -47,8 +50,9 @@ In the fish shell, replace the `export` line with
 
 ## What you need
 
-- **Linux.** Tested on Ubuntu with PostgreSQL 16. Other versions, Docker and
-  macOS are untested.
+- **Linux.** Tested on Ubuntu with PostgreSQL 16 and 18. Other versions, Docker
+  and macOS are untested. PostgreSQL 18 adds the per-backend I/O counters behind
+  the "I/O by this backend" lines; on 15 to 17 those lines are left out.
 - **Python 3.10 or newer.** The only dependency, `psycopg`, is installed for you.
 - **PostgreSQL 15 or newer, with the contrib modules** (`pageinspect`,
   `pg_buffercache`, `pg_walinspect`, `auto_explain`). On Ubuntu and Debian the
@@ -57,7 +61,7 @@ In the fish shell, replace the `export` line with
   creates three extensions, switches on extra logging for its own session, and
   the statement you give it really runs (and commits, unless you pass `--rollback`).
 - **For the animations:** a terminal with UTF-8, at least 80x24 for the classic
-  theme and 100x30 for `catch` and `maze`. Exact colours need a terminal that
+  theme and 100x30 for `catch`, `maze`, `family` and the labs. Exact colours need a terminal that
   sets `COLORTERM=truecolor`, which most modern ones do.
 - **Optional, for `--os`:** `strace`, and permission to trace the server's processes.
 
@@ -221,12 +225,14 @@ pgtrail runs on the database host.
 | The animation, classic look | `pgtrail --theme classic "<sql>"` |
 | The animation as a monster-catching game | `pgtrail --theme catch "<sql>"` |
 | The animation as a maze chase | `pgtrail --theme maze "<sql>"` |
+| The animation as a family sitcom | `pgtrail --theme family "<sql>"` |
 | More time to read each step | add `--pace slow` or `--pace slower` |
 | How fast it really was, no animation | `pgtrail --pace actual "<sql>"` |
 | The raw trace as JSON | `pgtrail --json "<sql>"` |
 | Just the essentials, on one screen | `pgtrail --detail summary "<sql>"` |
 | Another session at the same time | `pgtrail --with "<other sql>" "<sql>"` |
 | A deadlock, and how PostgreSQL breaks it | see [Two sessions at once](#two-sessions-at-once) |
+| Break something on purpose and fix it | `pgtrail lab bloat` (see [Labs](#labs-break-it-on-purpose)) |
 
 Any `--theme`, and any `--pace` except `actual`, starts the animation. With a
 pace and no theme, the theme is `classic`.
@@ -246,12 +252,24 @@ pace and no theme, the theme is `classic`.
   eaten in order across three lanes (wire and planning, execution, commit).
   Locks are ghosts that chase the chomper while held; the COMMIT flush is the
   power pellet that sends them home.
+- **`family`** (100x30): an episode of an animated family sitcom, with original
+  characters, each one a part of the engine. Hank, the loud dad on the couch,
+  is the client. Lex, the scheming genius baby, parses and plans (his "master
+  plans" are the plans considered). Barkley, the dog with the martini, is the
+  buffer manager: he fetches pages from the basement (the data files) into the
+  fridge (shared buffers). Lorraine writes everything in her diary first (the
+  WAL) and locks it in the safe at COMMIT (the fsync). Peg holds the bathroom
+  key when another session has a lock you wait for. Cutaway gags give a
+  metaphor before each plain explanation.
 
-In `catch` and `maze`, each ball or pellet colour is one kind of event (query,
+In `catch`, `maze` and `family`, each colour is one kind of event (query,
 disk read, cache hit, modified, WAL, to disk), and every playful line in the
-text box has a plain explanation under it. All three themes show the plans the
-planner compared during the PLAN stage, and the data file or WAL file behind
-each page as it is read or written.
+text box has a plain explanation under it. All the themes show the plans the
+planner compared during the PLAN stage, the data file or WAL file behind each
+page as it is read or written, and the storage engine's own moments: a B-tree
+page splitting, the tree growing a level, a big value moved to TOAST, a ring
+buffer, evictions, and (with `--detail full`) a changed page drawn as a slotted
+page.
 
 ### Paces and keys
 
@@ -376,7 +394,7 @@ version of this list.
 | `--max-pages` | a whole number, 0 or more | `8` |
 | `--json` | flag | off |
 | `--no-color` | flag | off (automatic when the output is not a terminal) |
-| `--theme` | `classic`, `catch`, `maze` | none: no animation (`classic` when animating) |
+| `--theme` | `classic`, `catch`, `maze`, `family` | none: no animation (`classic` when animating) |
 | `--pace` | `normal`, `slow`, `slower`, `actual` | `normal` (when animating) |
 | `--version` | flag | |
 | `-h`, `--help` | flag | |
@@ -523,6 +541,7 @@ top, and any text that still does not fit is shown a page at a time
 | `classic` | 80x24 | client, backend, shared buffers and disk as boxes |
 | `catch` | 100x30 | a monster-catching adventure |
 | `maze` | 100x30 | a maze chase |
+| `family` | 100x30 | an animated family sitcom |
 
 **`--pace`.** How long each step stays on screen. Any value starts the
 animation, except `actual`, which shows no animation.
@@ -625,6 +644,42 @@ server's own deadlock message with the cycle, who was cancelled, and that your
 statement then finished. In the games: a rival trainer, a blocking ghost, or two
 players each stuck waiting for the other.
 
+## Labs: break it on purpose
+
+```
+pgtrail lab <name> [-d DSN] [--pace normal|slow|slower] [--keep] [--json] [--no-color]
+```
+
+A lab is a small experiment: set something up, measure it, break it the way
+it breaks in real life, measure again, fix it, measure again. The key queries
+are traced with pgtrail, so every number is measured, not made up.
+
+Labs work only in their own scratch schema, `pgtrail_lab`, which they create
+and drop again (`--keep` leaves it, to look around). They never touch your
+tables, and they refuse to run if a `pgtrail_lab` schema exists that pgtrail
+did not make. Like pgtrail itself, they need a superuser on a throwaway
+instance.
+
+| Lab | What breaks | What it shows (measured on the test database) |
+|---|---|---|
+| `stale-stats` | 300,000 rows loaded without `ANALYZE` | the planner guesses about 4,000 rows and gets 301,000 (around 70× off), keeps the plan for a few rows and takes about 45 ms; after `ANALYZE` it switches to a seq scan and takes about 23 ms |
+| `bloat` | every row updated four times, no vacuum | the table grows from 247 to 1,234 pages for the same 20,000 rows, and a scan reads all of them; `VACUUM` frees the space but does not shrink the file (the next update reuses it); `VACUUM FULL` brings it back to 247 |
+| `idle-in-transaction` | a session opens a transaction and wanders off | `VACUUM` removes nothing: "1,000 are dead but not yet removable"; once the session ends, all 1,000 are removed |
+
+Without `--pace`, a lab prints a report: each step with its SQL and
+measurements, a results table and the lesson. With `--pace`, it plays in its
+own look: a mad scientist's lab, where Professor Krank runs the experiment
+and his eager assistant Pip presses the buttons that break things. The
+specimen tubes show the lab's key number (the table file's size with its live,
+dead and free space; the planner's guess against the real rows; dead rows
+removed against stuck), and the lab notebook fills with the results.
+
+```bash
+pgtrail lab stale-stats
+pgtrail lab bloat --pace normal
+pgtrail lab idle-in-transaction --json > lab.json
+```
+
 ## What the report shows
 
 | # | Section | What it shows | Where it comes from |
@@ -633,9 +688,9 @@ players each stuck waiting for the other.
 | 2 | STAGES | Time, CPU time and page faults in parse, analyze, rewrite, plan and execute; then the server's own query tree and plan tree | `log_parser_stats`, `log_planner_stats`, `log_executor_stats`; `debug_print_parse`, `debug_print_rewritten`, `debug_print_plan` |
 | 3 | PLAN | The executed plan with rows, buffers and WAL per node; where the planner's row estimates were off; rows a filter threw away; sorts and hashes in memory or spilled to disk, and temp files; the plans the planner compared, with costs; the statistics behind the estimates; each B-tree index used, and the lookup walked from root to leaf | `auto_explain`, `EXPLAIN` with `enable_*` settings, `pg_stats`, `pageinspect` |
 | 4 | LOCKS | Locks held when the statement finished; with `--lock-wait`, `--with` or `--deadlock`, whether it waited, for what and for how long, and the deadlock the server found | `pg_locks`, `pg_stat_activity`, the server's deadlock report |
-| 5 | BUFFER CACHE | Pages read in, hit, modified or dirtied, catalogs included, and each relation's data file | `pg_buffercache`, diffed before and after |
-| 6 | WAL | The log records the statement wrote, and the WAL file they went to | `pg_walinspect` |
-| 7 | PAGES | Line pointers, new and old row versions, index entries | `pageinspect` |
+| 5 | BUFFER CACHE | Pages read in, hit, brand new, modified or dirtied, catalogs and TOAST tables included, and each relation's data file; then the backend's own I/O: hits, reads, evictions, ring buffers for big scans, pages it had to write itself, and its WAL writes and fsyncs | `pg_buffercache`, diffed before and after; `pg_stat_get_backend_io` (PostgreSQL 18) |
+| 6 | WAL | The log records the statement wrote, and the WAL file they went to; then what they did to the structure: B-tree page splits (where the page was cut, and why an append at the right edge leaves the left page nearly full), a new root that makes the tree a level taller, deduplication, and big values cut into TOAST chunks | `pg_walinspect` |
+| 7 | PAGES | Each changed page drawn to scale as a slotted page (header, line pointers growing down, free space, tuples growing up), its checksum, new and old row versions, index entries | `pageinspect` |
 | 8 | COMMIT | The commit round trip and the WAL flush | libpq `PQtrace` |
 | 9 | AFTERMATH | Pages still dirty in memory; optional forced checkpoint | `pg_buffercache` |
 | 10 | SYSCALLS | Every file and socket syscall, translated to relations and blocks | `strace` (with `--os`) |
@@ -688,6 +743,8 @@ and `pg_wal/` for the WAL.
 | Colours look plain | run `export COLORTERM=truecolor` (fish: `set -x COLORTERM truecolor`) |
 | No pages read from disk, only hits | the pages were already in memory; restart the test database first |
 | `--os`: strace cannot attach | allow tracing until the next reboot with `sudo sysctl kernel.yama.ptrace_scope=0`, or run pgtrail with `sudo -E`; in Docker add `--cap-add=SYS_PTRACE` |
+| `the test cluster was made by PostgreSQL 16, but ... is PostgreSQL 18` | the system's PostgreSQL was upgraded; the test data is throwaway, so run `scripts/testdb.sh reset` |
+| `A schema named pgtrail_lab exists and pgtrail did not make it` | a lab will not touch a schema it did not create; rename or drop it yourself |
 | `scripts/testdb.sh` cannot find `initdb` | set `PGBIN` to your PostgreSQL `bin` folder, e.g. `PGBIN=/usr/lib/postgresql/16/bin scripts/testdb.sh start` |
 
 ## How the code is laid out
@@ -699,7 +756,10 @@ pgtrail/
   render.py            text report; reads the trace dict only
   actual.py            --pace actual: the real timing, printed at once
   arcade.py            the animation player and the classic theme
-  catch.py, maze.py    the other themes, same trace dict
+  catch.py, maze.py,   the other themes, same trace dict
+  family.py
+  lab.py               pgtrail lab: the experiments, and their text report
+  labview.py           the labs' animated look
   palette.py           the themes' colours
   rels.py              filenode → relation name and data file path
   collectors/
@@ -712,6 +772,7 @@ pgtrail/
     btree.py           layer 6b the B-tree indexes used, walked root to leaf
     locks.py           layer 3  lock manager
     buffers.py         layer 4  buffer manager
+    io.py              layer 4b the backend's I/O (pg_stat_io, PostgreSQL 18)
     wal.py             layer 5  write-ahead log
     pages.py           layer 6  page contents
     syscalls.py        layer 7  operating system
@@ -734,6 +795,8 @@ collector and a section in each view.
   at 5. An ordered list of every buffer pin needs uprobes on the buffer manager.
 - **CPU caches.** CPU time and page faults are shown per stage; cache misses
   and instruction counts need `perf stat`, which this kernel only allows root.
+- **Latches.** The buffer manager's short-term locks on pages (LWLocks) last
+  microseconds; one statement cannot catch them honestly.
 - **The raw parse tree.** The trees shown start after parse analysis; the raw
   grammar output before it is only printed by a specially compiled server.
 - **B-tree lookups beyond one integer key.** The root-to-leaf walk is shown for

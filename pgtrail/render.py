@@ -608,9 +608,10 @@ def btree_drawing(trace, width=92):
                     line[start:start + len(label)] = list(label)
                 x += w
             line[min(first, mid)], line[max(last, mid)] = "┌", "┐"
-            line[mid] = "┼" if line[mid] == "┬" else "┴"
-            if mid == min(first, mid) or mid == max(last, mid):
-                line[mid] = "├" if mid == min(first, mid) else "┤"
+            if line[mid] in "─┬┌┐":         # not inside a "N more" label
+                line[mid] = "┼" if line[mid] == "┬" else "┴"
+                if mid == min(first, mid) or mid == max(last, mid):
+                    line[mid] = "├" if mid == min(first, mid) else "┤"
             # color the way from the parent to the branch taken
             for i in range(min(mid, target), max(mid, target) + 1):
                 hl[i] = line[i] not in " " and not line[i].isalnum()
@@ -715,6 +716,219 @@ def btree_lines(trace):
     return rows
 
 
+def _desc(record):
+    """A WAL record's description as a dict: "level: 0, firstrightoff: 367" → {...}."""
+    out = {}
+    for part in (record.get("description") or "").split(", "):
+        key, _, value = part.partition(": ")
+        out[key.strip()] = value.strip()
+    return out
+
+
+def _btree_page(trace, relation, block):
+    pages = trace.get("pages") if isinstance(trace.get("pages"), dict) else {}
+    return next((p for p in pages.get("pages", []) if p["relation"] == relation
+                 and p["block"] == block and p["type"] == "btree"), None)
+
+
+def structure_changes(trace):
+    """B-tree splits, new roots and deduplication, and big values moved to TOAST,
+    from the statement's WAL records: [(kind, title, words)]."""
+    w = trace.get("wal") if isinstance(trace.get("wal"), dict) else {}
+    out, chunks = [], {}
+    for r in w.get("records", []):
+        if r["owner"] != "statement":
+            continue
+        blocks, kind = r["blocks"], r["record_type"]
+        if r["resource_manager"] == "Btree" and kind in ("SPLIT_L", "SPLIT_R") and len(blocks) >= 2:
+            d, index = _desc(r), blocks[0]["relation"]
+            left, right = blocks[0]["block"], blocks[1]["block"]
+            level = "leaf" if d.get("level") == "0" else "inner"
+            side = "right" if kind == "SPLIT_R" else "left"
+            words = (f"{level} block {left} of {index} had no room for the new key, so it was cut in two: "
+                     f"items from {d.get('firstrightoff', '?')} on moved to a new block {right}, linked as "
+                     f"its right sibling, and the new key went into the {side} half. The parent page gets a "
+                     "separator key pointing at the new block")
+            lp, rp = _btree_page(trace, index, left), _btree_page(trace, index, right)
+            if lp and rp:
+                words += f". Now block {left} holds {lp['live_items']} items and block {right} {rp['live_items']}"
+                if rp["live_items"] * 3 < lp["live_items"]:
+                    words += (": not half and half, because the key was added at the right edge; with keys "
+                              "that keep growing, PostgreSQL leaves the left page nearly full (fillfactor "
+                              "90) and starts the new one almost empty")
+            out.append(("split", f"PAGE SPLIT in {index}", words))
+        elif r["resource_manager"] == "Btree" and kind == "NEWROOT" and blocks:
+            level = int(_desc(r).get("level", "0") or 0)
+            out.append(("newroot", f"THE TREE GREW: {blocks[0]['relation']}",
+                        f"the root page itself split, so a new root (block {blocks[0]['block']}) was put on "
+                        f"top of the two halves: the index is now {level + 1} levels tall. A B-tree only "
+                        "ever grows at the top, which keeps every leaf at the same depth"))
+        elif r["resource_manager"] == "Btree" and kind == "DEDUP" and blocks:
+            out.append(("dedup", f"DEDUPLICATION in {blocks[0]['relation']}",
+                        f"leaf block {blocks[0]['block']} was full of equal keys: instead of splitting, "
+                        "PostgreSQL merged them into posting lists, one key with a list of row addresses"))
+        for b in blocks:
+            if b["kind"] == "toast" and r["resource_manager"] == "Heap" and kind.startswith("INSERT"):
+                chunks[b["relation"]] = chunks.get(b["relation"], 0) + 1
+    owners = {}
+    for g in (trace.get("buffers") or {}).get("relations", []) if isinstance(trace.get("buffers"), dict) else []:
+        if g.get("toast_of"):
+            owners[g["name"]] = g["toast_of"]
+    for rel, n in chunks.items():
+        owner = owners.get(rel, "its table")
+        out.append(("toast", f"TOO BIG FOR THE PAGE: {owner}",
+                    f"a value over about 2 kB does not stay in its row: PostgreSQL compresses it if it can, "
+                    f"cuts it into chunks of about 2 kB and stores them in {rel}, the TOAST table of {owner}; "
+                    f"the row keeps only a pointer. This statement wrote {n} chunk{'s' * (n != 1)}"))
+    toast_read = [g for g in ((trace.get("buffers") or {}).get("relations", [])
+                              if isinstance(trace.get("buffers"), dict) else [])
+                  if g.get("kind") == "toast" and g["name"] not in chunks]
+    for g in toast_read:
+        out.append(("toast", f"FETCHED FROM TOAST: {g.get('toast_of', g['name'])}",
+                    f"a big value lives outside its row, in {g['name']}: reading it meant "
+                    f"{len(g['pages'])} more page{'s' * (len(g['pages']) != 1)} to fetch its chunks"))
+    return out
+
+
+_LAYOUT = (("header", "H"), ("pointers", "▤"), ("free", "·"), ("tuples", "█"), ("special", "S"))
+
+
+def page_layout(h, width=60):
+    """A slotted page drawn to scale: [(chars, part)] for header, line pointers,
+    free space, tuples and the special space."""
+    size = h["page_size"]
+    sizes = {"header": 24, "pointers": h["lower"] - 24, "free": h["upper"] - h["lower"],
+             "tuples": h["special"] - h["upper"], "special": size - h["special"]}
+    cells = {k: (max(1, round(v * width / size)) if v > 0 else 0) for k, v in sizes.items()}
+    cells["free"] += width - sum(cells.values())    # rounding: free space takes up the slack
+    if cells["free"] < 0:
+        biggest = max(cells, key=cells.get)
+        cells[biggest] += cells["free"]
+        cells["free"] = 0
+    return [(char * cells[part], part) for part, char in _LAYOUT if cells[part]]
+
+
+def page_layout_words(h):
+    special = h["page_size"] - h["special"]
+    return (f"header 24 B · {h['line_pointers']} line pointers ({h['lower'] - 24:,} B) grow down → · "
+            f"{h['free_bytes']:,} B free · ← tuples ({h['special'] - h['upper']:,} B) grow up from the end"
+            + (f" · special space {special} B" if special else ""))
+
+
+def checksum_words(trace, h):
+    on = (trace["meta"].get("settings") or {}).get("data_checksums") == "on"
+    if "checksum" not in h:
+        return ""
+    if on:
+        return ("data_checksums is on: each page's checksum is computed as it is written to disk and "
+                "checked when it is read back, to catch a corrupted page")
+    return "data_checksums is off: a corrupted page would go unnoticed"
+
+
+_CONTEXTS = {
+    "normal": "shared buffers",
+    "bulkread": "ring buffer (big sequential scan)",
+    "bulkwrite": "ring buffer (bulk write)",
+    "vacuum": "ring buffer (VACUUM)",
+    "init": "startup",
+}
+
+
+def _kb(b):
+    return f"{b / 1024:,.0f} kB" if b >= 1024 else f"{b} B"
+
+
+def io_lines(trace):
+    """What this backend did with the buffer manager and the WAL, from pg_stat_io."""
+    info = trace.get("io")
+    if not isinstance(info, dict) or "error" in info:
+        return []
+    lines = []
+    page_writes = sum(c["writes"] for c in info["contexts"] if c["object"] == "relation")
+    for c in info["contexts"]:
+        if c["object"] == "wal":
+            if not (c["writes"] or c["fsyncs"]):
+                continue
+            line = (f"WAL: this backend wrote {_kb(c['write_bytes'])} in {c['writes']:,} write(s) and "
+                    f"called fsync {c['fsyncs']} time(s) itself")
+            if page_writes:
+                line += (": before a dirty page can be written, the WAL describing it must be on disk "
+                         "(the write-ahead rule)")
+            elif trace["meta"].get("xid") and trace["end"]["command"] == "COMMIT":
+                line += ": the COMMIT flush"
+            lines.append(line)
+            if not trace["meta"].get("xid"):
+                checksums = (trace["meta"].get("settings") or {}).get("data_checksums") == "on"
+                lines.append("   a read-only statement wrote WAL: " + (
+                    "it set hint bits, and with data_checksums on, the first change to a page after a "
+                    "checkpoint logs a full copy of it" if checksums else
+                    "cleaning up pages it read (pruning old row versions) is logged too"))
+            continue
+        if c["object"] != "relation":
+            continue
+        where = _CONTEXTS.get(c["context"], c["context"])
+        parts = []
+        if c["hits"]:
+            parts.append(f"{c['hits']:,} hits")
+        if c["reads"]:
+            parts.append(f"{_kb(c['read_bytes'])} read in {c['reads']:,} I/O call(s)")
+        if c["extends"]:
+            parts.append(f"{c['extends']:,} new page(s) added to the file")
+        if c["evictions"]:
+            parts.append(f"{c['evictions']:,} eviction(s)")
+        if c["reuses"]:
+            parts.append(f"{c['reuses']:,} ring slot reuse(s)")
+        if c["writes"]:
+            parts.append(f"{c['writes']:,} page(s) written by the backend itself ({_kb(c['write_bytes'])})")
+        if parts:
+            lines.append(f"{where}: " + ", ".join(parts))
+        if c["context"] == "bulkread":
+            lines.append("   a scan of a table bigger than a quarter of shared_buffers cycles through a small "
+                         "ring of buffers, so one big read cannot push everyone else's pages out")
+        if c["context"] == "normal" and c["evictions"]:
+            lines.append("   the cache was full: for each page it had to bring in, the clock sweep picked a "
+                         "victim, a buffer nobody had used lately (usage count 0)")
+        if c["writes"]:
+            lines.append("   a victim that is dirty must be written out before its buffer can be reused; "
+                         "here the backend paid for that write itself")
+    return lines
+
+
+def book_events(trace):
+    """The storage-engine moments worth a scene of their own, for the animations:
+    [(kind, title, words)] with kind split, newroot, dedup, toast, ring, evict or write."""
+    out = list(structure_changes(trace))
+    info = trace.get("io")
+    rows = info.get("contexts", []) if isinstance(info, dict) else []
+    for c in rows:
+        if c["object"] != "relation":
+            continue
+        if c["context"] in ("bulkread", "bulkwrite", "vacuum") and (c["reads"] or c["writes"] or c["extends"]):
+            out.append(("ring", f"RING BUFFER ({_CONTEXTS[c['context']].split('(')[1].rstrip(')')})",
+                        f"{_kb(c['read_bytes'] + c['write_bytes'])} went through a small ring of buffers that "
+                        "is reused over and over, so this big job cannot push everyone else's pages out of "
+                        "shared_buffers"))
+        elif c["context"] == "normal" and c["evictions"]:
+            out.append(("evict", f"CACHE FULL: {c['evictions']:,} EVICTION(S)",
+                        "shared_buffers had no free slot, so the clock sweep went round and reused buffers "
+                        "nobody had touched lately (usage count down to 0)"))
+    writes = sum(c["writes"] for c in rows if c["object"] == "relation")
+    if writes:
+        out.append(("write", f"THE BACKEND WROTE {writes:,} PAGE(S) ITSELF",
+                    "the buffers it wanted to reuse held dirty pages, so it wrote them to their data files "
+                    "first, after making sure the WAL covering them was on disk"))
+    return out
+
+
+def layout_view(trace):
+    """The first page this statement changed, drawn as a slotted page: (title, header) or None."""
+    pages = trace.get("pages") if isinstance(trace.get("pages"), dict) else {}
+    for p in pages.get("pages", []):
+        if p["type"] == "heap" and p.get("changes"):
+            return f"{p['relation']} block {p['block']}", p["header"]
+    return None
+
+
 def considered(trace):
     """The plans the planner compared, chosen first, then by estimated cost."""
     plans = trace.get("plans")
@@ -786,6 +1000,18 @@ def _messages(out, st, messages):
         arrow = "→" if m["dir"].startswith("client") else "←"
         name = m["type"] + (f" ×{m['count']}" if m["count"] > 1 else "")
         out.append(f"   +{m['at_ms']:7.3f} ms  {arrow} {name:<22} {m['bytes']:>6} B  {st.dim(m['label'])}")
+
+
+def _short(text, width):
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def _layout(out, st, trace, h):
+    """One page drawn to scale, as the book's slotted page, and its checksum."""
+    colors = {"header": st.dim, "pointers": st.warn, "free": st.dim, "tuples": st.good, "special": st.dim}
+    out.append("     [" + "".join(colors[part](chars) for chars, part in page_layout(h, 64)) + "]")
+    checksum = f" · checksum 0x{h['checksum']:04x}" if "checksum" in h else ""
+    out.append("     " + st.dim(page_layout_words(h) + checksum))
 
 
 def _plan_node(out, st, node, prefix="", last=True, root=True):
@@ -984,12 +1210,15 @@ def render(trace, color=None, detail="full"):
             if g["system"] and not any(p["loaded"] or p["modified"] or p["dirtied"] for p in g["pages"]):
                 hit_only.append(f"{name} ({len(g['pages'])})")
                 continue
-            out.append(f"   {st.bold(name)} {st.dim('(' + kind + ')')}")
+            owner = f", holds the big values of {g['toast_of']}" if g.get("toast_of") else ""
+            out.append(f"   {st.bold(name)} {st.dim('(' + kind + owner + ')')}")
             if g.get("file"):
                 out.append("      " + st.dim("file " + g["file"]))
             for p in g["pages"][:MAX_PER_RELATION]:
                 what = []
-                if p["loaded"]:
+                if p.get("new"):
+                    what.append(("new page", st.warn))
+                elif p["loaded"]:
                     what.append(("read in", st.warn))
                 if p["modified"]:
                     what.append(("modified", st.bad))
@@ -1009,6 +1238,7 @@ def render(trace, color=None, detail="full"):
         s = b["summary"]
         parts = [text for count, text in (
             (s["loaded"], f"{s['loaded']} read in from the OS"),
+            (s.get("new"), f"{s.get('new')} brand new (added to the file)"),
             (s["modified"], f"{s['modified']} modified (WAL-logged)"),
             (s["dirtied_without_wal"], f"{s['dirtied_without_wal']} dirtied without a WAL record of its own "
                                        "(hint bits, free space or visibility map)"),
@@ -1017,6 +1247,15 @@ def render(trace, color=None, detail="full"):
         out.append(f"   {s['touched']} page(s) changed state" + (": " + ", ".join(parts) if parts else ""))
         out.append("   " + st.dim("usage count stops at 5, so hits on very hot pages are invisible here; "
                                   "the plan's 'hit' numbers are exact"))
+    io = io_lines(trace)
+    if io:
+        out.append("")
+        out.append(f"   {st.bold('I/O BY THIS BACKEND')}  " + st.dim("pg_stat_io, counted by the server"))
+        for line in io:
+            indent = len(line) - len(line.lstrip())
+            for i, part in enumerate(textwrap.wrap(line.strip(), 94 - indent)):
+                text = "   " + " " * indent + ("" if i == 0 else "  ") + part
+                out.append(st.dim(text) if indent else text)
 
     # 6 ------------------------------------------------------------------
     section("WAL", "records written to the log, in order")
@@ -1045,6 +1284,14 @@ def render(trace, color=None, detail="full"):
                                       "logs the whole page"))
         if w["other_transactions_hidden"]:
             out.append("   " + st.dim(f"{w['other_transactions_hidden']} record(s) from other transactions hidden"))
+    changes = structure_changes(trace)
+    if changes:
+        out.append("")
+        out.append(f"   {st.bold('STRUCTURE CHANGES')}  " + st.dim("what those records did to the B-trees and big values"))
+        for _, title, words in changes:
+            out.append("   " + st.warn(title))
+            for line in textwrap.wrap(words, 92):
+                out.append("     " + st.dim(line))
 
     # 7 ------------------------------------------------------------------
     if "pages" in trace and full:
@@ -1058,10 +1305,11 @@ def render(trace, color=None, detail="full"):
                     out.append(f"   {st.bold(p['relation'])} block {p['block']} (heap)  "
                                f"{h['line_pointers']} line pointers ({states}), "
                                f"lower {h['lower']}, upper {h['upper']}, {h['free_bytes']} B free, page LSN {h['lsn']}")
+                    _layout(out, st, trace, h)
                     for c in p["changes"]:
                         where = f"     lp {c['lp']:<4} at offset {c['offset']:<5} {c['length']:>4} B  "
                         if c["action"] == "created":
-                            row = f" {c['row']}" if c.get("row") else ""
+                            row = f" {_short(c['row'], 70)}" if c.get("row") else ""
                             hot = " (heap-only tuple: no new index entry)" if c["heap_only"] else ""
                             out.append(where + st.good(f"new tuple, xmin {c['xmin']}") + row + st.dim(hot))
                         elif c["action"] == "superseded":
@@ -1080,9 +1328,14 @@ def render(trace, color=None, detail="full"):
                     out.append(f"   {st.bold(p['relation'])} block {p['block']} (btree {p['node']}, level {p['level']})  "
                                f"{p['live_items']} live items, {p['dead_items']} dead, {p['free_bytes']} B free, "
                                f"page LSN {h['lsn']}")
+                    _layout(out, st, trace, h)
                     for e in p["entries"]:
                         out.append(f"     item {e['item']:<4} " + st.good(f"→ heap tuple {e['points_to']}")
                                    + st.dim(f"  key bytes {e['key_bytes']}"))
+            if pg["pages"]:
+                words = checksum_words(trace, pg["pages"][0]["header"])
+                if words:
+                    out.append("   " + st.dim(words))
             if pg["not_shown"]:
                 out.append("   " + st.dim(f"{pg['not_shown']} more page(s) not shown (--max-pages)"))
             if not pg["pages"] and not pg["not_shown"]:

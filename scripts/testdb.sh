@@ -63,6 +63,15 @@ SQL
 start() {
     local fresh=0
     [ -d "$DATA" ] || { init; fresh=1; }
+    # an OS upgrade can bring a newer PostgreSQL that cannot open this cluster
+    local made_by now
+    made_by="$(cat "$DATA/PG_VERSION")"
+    now="$("$BIN/pg_ctl" --version | sed -E 's/.* ([0-9]+)(\.[0-9]+)?.*/\1/')"
+    if [ "$made_by" != "$now" ]; then
+        echo "the test cluster was made by PostgreSQL $made_by, but $BIN is PostgreSQL $now." >&2
+        echo "it is throwaway data: run '$0 reset' to recreate it" >&2
+        exit 1
+    fi
     mkdir -p -m 700 "$SOCK"                 # /tmp is emptied at reboot
     "$BIN/pg_ctl" -D "$DATA" -l "$DIR/server.log" status >/dev/null 2>&1 \
         || "$BIN/pg_ctl" -D "$DATA" -l "$DIR/server.log" -w start >/dev/null

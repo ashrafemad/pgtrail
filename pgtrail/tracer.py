@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 import psycopg
 
-from .collectors import (btree, buffers, contention, locks, pages, plans, stages, statistics,
+from .collectors import (btree, buffers, contention, io, locks, pages, plans, stages, statistics,
                          syscalls, trees, wal)
 from .collectors.protocol import parse_trace
 from .rels import Rels
@@ -34,6 +34,7 @@ SESSION = (
 SETTINGS_OF_INTEREST = (
     "shared_buffers", "block_size", "wal_level", "synchronous_commit", "fsync",
     "full_page_writes", "wal_sync_method", "checkpoint_timeout", "work_mem",
+    "data_checksums", "io_method",
 )
 BACKGROUND = ("checkpointer", "background writer", "walwriter")
 # --trees: the backend sends its query, rewritten and plan trees as LOG notices
@@ -185,6 +186,11 @@ def run_trace(dsn, sql, *, commit=True, cold=False, checkpoint=False, os_trace=F
     buffers.snapshot(obs)
     locks.collect(obs, pid)
 
+    io_before = None
+    if io.available(obs):
+        io.flush(tgt)
+        io_before = io.snapshot(obs, pid)
+
     blocker = None
     if lock_wait_ms or with_sql:
         try:
@@ -273,14 +279,20 @@ def run_trace(dsn, sql, *, commit=True, cold=False, checkpoint=False, os_trace=F
         # returns rows keeps its portal open until the transaction ends, and
         # auto_explain reports the plan only when the portal closes.
         trace["plan"] = stages.parse_notices(notices[len(statement_notices):])[1]
+    if io_before is not None:
+        def backend_io():
+            io.flush(tgt)
+            return {"contexts": io.diff(io_before, io.snapshot(obs, pid))}
+        trace["io"] = _safe(backend_io)
 
     end_lsn = wal.wait_flushed(obs)
     trace["wal"] = _safe(wal.collect, obs, rels, start_lsn, end_lsn, xid)
-    modified = []
+    modified, created = [], []
     if "error" not in trace["wal"]:
         modified = [b for r in trace["wal"]["records"] for b in r["blocks"]]
+        created = wal.new_pages(trace["wal"]["records"])
         trace["pages"] = _safe(pages.collect, obs, trace["wal"], xid, committed, max_pages)
-    trace["buffers"] = _safe(buffers.diff, rels, before, after, [b["key"] for b in modified])
+    trace["buffers"] = _safe(buffers.diff, rels, before, after, [b["key"] for b in modified], created)
 
     # ---- what is left for the background processes ----------------------
     if "error" not in trace["buffers"]:
